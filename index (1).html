@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="ca">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reproductor P2P</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
+  input { width: 100%; box-sizing: border-box; padding: 12px; font-size: 16px; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; margin-bottom: 8px; }
+  button { padding: 12px; font-size: 16px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; }
+  .full { width: 100%; }
+  video { width: 100%; margin: 12px 0; background: #000; border-radius: 8px; }
+  #estat { margin: 8px 0; font-size: 14px; color: #aaa; }
+  details { margin: 8px 0; font-size: 14px; color: #aaa; }
+  summary { padding: 6px 0; }
+  #graella { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 8px; margin-top: 8px; }
+  .canal { background: #1c1c1c; border-radius: 10px; padding: 8px; text-align: center; position: relative; }
+  .canal img { width: 64px; height: 64px; object-fit: contain; border-radius: 8px; background: #000; }
+  .canal .nom { font-size: 13px; margin: 6px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .canal button { padding: 6px 8px; font-size: 13px; margin: 2px; }
+  .canal .x { position: absolute; top: 2px; right: 2px; background: #7f1d1d; padding: 2px 7px; font-size: 12px; }
+  .ace { background: #16a34a; }
+</style>
+</head>
+<body>
+  <input id="enllac" placeholder="magnet:… · acestream://… · ID acestream (40 caràcters)">
+  <button class="full" id="play">Reproduir</button>
+  <button class="full ace" id="obrir" style="margin-top:8px">Obrir amb Ace Stream</button>
+  <button class="full" id="extern" style="margin-top:8px;background:#9333ea">Obrir amb reproductor extern</button>
+  <select id="repro" style="width:100%;padding:12px;font-size:16px;margin-top:8px;border-radius:8px;background:#222;color:#eee;border:1px solid #444">
+    <option value="">Triar-ho cada vegada</option>
+    <option value="org.videolan.vlc">VLC</option>
+    <option value="com.mxtech.videoplayer.ad">MX Player</option>
+    <option value="com.mxtech.videoplayer.pro">MX Player Pro</option>
+    <option value="ace:org.acestream.media">Ace Stream Media</option>
+    <option value="ace:org.acestream.engine">Ace Stream Engine</option>
+    <option value="custom">Altra app (escriure paquet)…</option>
+  </select>
+  <input id="paqCustom" placeholder="Paquet de l'app, ex: com.exemple.mcp2p" style="display:none;margin-top:8px">
+  <button class="full" id="diag" style="margin-top:8px;background:#444">🔍 Diagnòstic</button>
+  <pre id="diagOut" style="white-space:pre-wrap;font-size:13px;color:#ccc;margin:8px 0"></pre>
+  <div id="estat">Esperant enllaç…</div>
+  <video id="player" controls playsinline></video>
+
+  <details>
+    <summary>Motor AceStream</summary>
+    <input id="motor" value="127.0.0.1:6878">
+  </details>
+
+  <details>
+    <summary>➕ Afegir canal</summary>
+    <input id="cNom" placeholder="Nom del canal">
+    <input id="cId" placeholder="acestream://… o ID de 40 caràcters">
+    <input id="cLogo" placeholder="URL del logo (opcional)">
+    <button class="full" type="button" id="cTriar" style="background:#444;margin-bottom:8px">📷 Triar foto de la galeria</button>
+    <input id="cFoto" type="file" accept="image/*" style="display:none">
+    <div id="cPrev" style="font-size:14px;margin-bottom:8px"></div>
+    <input id="fotoCanvi" type="file" accept="image/*" style="display:none">
+    <button class="full" id="cAfegir">Desar canal</button>
+  </details>
+
+  <div id="graella"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/webtorrent@1.9.7/webtorrent.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.8/dist/hls.min.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const estat = $('estat'), video = $('player');
+    let client = null, hls = null, timer = null;
+    const RE = /^(?:acestream:\/\/)?([0-9a-f]{40})/i;
+
+    /* ---------- Canals ---------- */
+    let canals = []; let canviIdx = -1; let fotoNova = '';
+    try { canals = JSON.parse(localStorage.getItem('canals') || '[]'); } catch (e) {}
+    function desar() {
+      try { localStorage.setItem('canals', JSON.stringify(canals)); }
+      catch (e) { estat.textContent = 'No es pot desar (memòria plena).'; }
+    }
+    const PLACEHOLDER = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#333"/><text x="32" y="40" font-size="26" text-anchor="middle" fill="#888">TV</text></svg>');
+
+    function pinta() {
+      const g = $('graella'); g.innerHTML = '';
+      canals.forEach((c, i) => {
+        const d = document.createElement('div'); d.className = 'canal';
+        const img = document.createElement('img');
+        img.style.cursor = 'pointer'; img.title = 'Canvia el logo'; img.onclick = () => { canviIdx = i; $('fotoCanvi').click(); };
+        img.src = c.logo || PLACEHOLDER; img.onerror = () => { img.src = PLACEHOLDER; };
+        const n = document.createElement('div'); n.className = 'nom'; n.textContent = c.nom;
+        const p = document.createElement('button'); p.textContent = '▶';
+        p.onclick = () => { $('enllac').value = c.id; reproduir(); window.scrollTo(0, 0); };
+        const a = document.createElement('button'); a.textContent = 'Ace'; a.className = 'ace';
+        a.onclick = () => obrirAce(c.id);
+        const x = document.createElement('button'); x.textContent = '✕'; x.className = 'x';
+        x.onclick = () => { if (confirm('Esborrar "' + c.nom + '"?')) { canals.splice(i, 1); desar(); pinta(); } };
+        const e = document.createElement('button'); e.textContent = 'Ext'; e.style.background = '#9333ea';
+        e.onclick = () => obrirExtern(c.id);
+        d.append(x, img, n, p, a, e); g.appendChild(d);
+      });
+    }
+
+    function redimensiona(file) {
+      return new Promise(res => {
+        const r = new FileReader();
+        r.onload = () => {
+          const im = new Image();
+          im.onload = () => {
+            const k = Math.min(1, 128 / Math.max(im.width, im.height));
+            const cv = document.createElement('canvas');
+            cv.width = Math.round(im.width * k); cv.height = Math.round(im.height * k);
+            cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
+            res(cv.toDataURL('image/jpeg', 0.8));
+          };
+          im.onerror = () => res('');
+          im.src = r.result;
+        };
+        r.readAsDataURL(file);
+      });
+    }
+
+    $('cTriar').onclick = () => $('cFoto').click();
+    $('cFoto').onchange = async () => {
+      const f = $('cFoto').files[0];
+      if (!f) return;
+      $('cPrev').textContent = 'Carregant foto…';
+      fotoNova = await redimensiona(f);
+      $('cPrev').innerHTML = fotoNova ? '✅ Foto carregada: <img src="' + fotoNova + '" style="height:40px;vertical-align:middle">' : '❌ No s\'ha pogut llegir la foto.';
+    };
+    $('fotoCanvi').onchange = async () => {
+      const f = $('fotoCanvi').files[0];
+      if (!f || canviIdx < 0) return;
+      const l = await redimensiona(f);
+      if (l) { canals[canviIdx].logo = l; desar(); pinta(); estat.textContent = 'Logo actualitzat.'; }
+      else estat.textContent = 'No s\'ha pogut llegir la foto.';
+      $('fotoCanvi').value = '';
+    };
+
+    $('cAfegir').onclick = async () => {
+      const nom = $('cNom').value.trim(), id = $('cId').value.trim();
+      if (!nom || !id) { estat.textContent = 'Cal nom i enllaç/ID.'; return; }
+      let logo = $('cLogo').value.trim();
+      if (fotoNova) logo = fotoNova;
+      canals.push({ nom, id, logo });
+      desar(); pinta();
+      ['cNom', 'cId', 'cLogo', 'cFoto'].forEach(i => $(i).value = ''); fotoNova = ''; $('cPrev').textContent = '';
+      estat.textContent = 'Canal desat.';
+    };
+
+    /* ---------- Reproducció ---------- */
+    function netejar() {
+      if (hls) { hls.destroy(); hls = null; }
+      if (client) { client.destroy(); client = null; }
+      if (timer) { clearInterval(timer); timer = null; }
+      video.removeAttribute('src'); video.load();
+    }
+
+    function ponerAce(id) {
+      const url = 'http://' + $('motor').value.trim() + '/ace/manifest.m3u8?id=' + id;
+      let provat = 0;
+
+      // Mode 1: HLS natiu del navegador (Chrome Android) — no té problemes de CORS
+      function natiu() {
+        estat.textContent = 'Carregant flux (mode natiu)… pot trigar uns segons';
+        video.onerror = () => {
+          if (provat < 6) { provat++; estat.textContent = 'Esperant el motor… intent ' + provat + '/6'; setTimeout(() => { video.src = url; video.play().catch(() => {}); }, 2500); }
+          else estat.textContent = 'No carrega: comprova que Ace Stream Engine està obert i que l\'ID té emissió.';
+        };
+        video.onplaying = () => { estat.textContent = 'Reproduint (AceStream)'; };
+        video.src = url;
+        video.play().catch(() => {});
+      }
+
+      // Mode 2: hls.js (si el navegador no sap HLS), amb retorn al mode natiu si falla
+      if (!video.canPlayType('application/vnd.apple.mpegurl') && window.Hls && Hls.isSupported()) {
+        estat.textContent = 'Connectant amb el motor AceStream…';
+        hls = new Hls({ manifestLoadingMaxRetry: 6, manifestLoadingRetryDelay: 2000 });
+        hls.loadSource(url); hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play(); estat.textContent = 'Reproduint (AceStream)'; });
+        hls.on(Hls.Events.ERROR, (e, d) => {
+          if (d.fatal) { hls.destroy(); hls = null; natiu(); }
+        });
+      } else natiu();
+    }
+
+    function ponerTorrent(id) {
+      client = new WebTorrent();
+      estat.textContent = 'Connectant…';
+      client.on('error', e => estat.textContent = 'Error: ' + e.message);
+      client.add(id, t => {
+        const f = t.files.find(f => /\.(mp4|webm|m4v|ogv)$/i.test(f.name));
+        if (!f) { estat.textContent = 'No hi ha cap vídeo compatible (mp4/webm).'; return; }
+        f.renderTo('#player', { autoplay: true });
+        timer = setInterval(() => {
+          estat.textContent = 'Peers: ' + t.numPeers + ' · ' + Math.round(t.progress * 100) + '% · ' + Math.round(t.downloadSpeed / 1024) + ' KB/s';
+        }, 1000);
+      });
+    }
+
+    function reproduir() {
+      const v = $('enllac').value.trim();
+      if (!v) return;
+      netejar();
+      const m = v.match(RE);
+      if (m) ponerAce(m[1]); else ponerTorrent(v);
+    }
+
+    function obrirAce(v) {
+      const m = (v || '').match(RE);
+      if (!m) { estat.textContent = 'Introdueix un enllaç acestream:// o un ID de 40 caràcters.'; return; }
+      estat.textContent = 'Obrint amb Ace Stream… (si no hi ha cap app, t\'enviarà a Play Store)';
+      // Obre qualsevol app que gestioni acestream://; si no n'hi ha cap, va a la fitxa d'Ace Stream Media
+      window.location.href = 'intent://' + m[1] +
+        '#Intent;scheme=acestream;action=android.intent.action.VIEW;' +
+        'S.browser_fallback_url=' + encodeURIComponent('https://play.google.com/store/apps/details?id=org.acestream.media') + ';end';
+    }
+
+    function obrirExtern(v) {
+      const m = (v || '').match(RE);
+      if (!m) { estat.textContent = 'Per al reproductor extern cal un enllaç acestream:// o un ID.'; return; }
+      const motor = $('motor').value.trim();
+      let sel = $('repro').value;
+      let url;
+      if (sel === 'custom') sel = 'ace:' + $('paqCustom').value.trim();
+      if (sel.startsWith('ace:')) {
+        // Apps d'AceStream o similars: reben directament l'enllaç acestream://
+        const pkg = sel.slice(4);
+        url = 'intent://' + m[1] + '#Intent;scheme=acestream;action=android.intent.action.VIEW;' + (pkg ? 'package=' + pkg + ';' : '') + 'end';
+        estat.textContent = 'Obrint amb ' + (pkg || 'l\'app per defecte') + '…';
+      } else {
+        // Reproductors de vídeo (VLC, MX…): reben l'adreça del flux del motor local
+        url = 'intent://' + motor + '/ace/getstream?id=' + m[1] +
+          '#Intent;scheme=http;action=android.intent.action.VIEW;type=video/*;' + (sel ? 'package=' + sel + ';' : '') + 'end';
+        estat.textContent = 'Obrint al reproductor extern (el motor ha d\'estar en marxa)…';
+      }
+      window.location.href = url;
+    }
+    $('repro').onchange = () => { $('paqCustom').style.display = $('repro').value === 'custom' ? 'block' : 'none'; };
+    $('extern').onclick = () => obrirExtern($('enllac').value.trim());
+    $('diag').onclick = async () => {
+      const out = $('diagOut'); const L = t => { out.textContent += t + '\n'; };
+      out.textContent = '';
+      const motor = $('motor').value.trim();
+      const m = $('enllac').value.trim().match(RE);
+      L('Pàgina oberta com: ' + location.protocol + '//' + (location.host || '(fitxer local)'));
+      L('Navegador: ' + (navigator.userAgent.match(/(Chrome|Firefox|Safari|Telegram|FB|Instagram)[^ ]*/g) || []).join(' '));
+      L('HLS natiu: ' + (video.canPlayType('application/vnd.apple.mpegurl') || 'no') + ' · hls.js: ' + (window.Hls ? (Hls.isSupported() ? 'sí' : 'no suportat') : 'NO carregat'));
+      L('--- Motor ' + motor + ' ---');
+      try {
+        const c = new AbortController(); setTimeout(() => c.abort(), 5000);
+        await fetch('http://' + motor + '/webui/api/service?method=get_version', { mode: 'no-cors', signal: c.signal });
+        L('✅ El motor respon.');
+      } catch (e) { L('❌ El motor NO respon (' + e.name + '). Obre Ace Stream Engine i comprova el port.'); }
+      try {
+        const c = new AbortController(); setTimeout(() => c.abort(), 5000);
+        const r = await fetch('http://' + motor + '/webui/api/service?method=get_version', { signal: c.signal });
+        L('✅ CORS permès: ' + (await r.text()).slice(0, 80));
+      } catch (e) { L('⚠️ CORS bloquejat o sense resposta (hls.js no funcionarà; cal mode natiu).'); }
+      if (m) {
+        L('--- Flux ' + m[1].slice(0, 8) + '… ---');
+        try {
+          const c = new AbortController(); setTimeout(() => c.abort(), 20000);
+          await fetch('http://' + motor + '/ace/manifest.m3u8?id=' + m[1], { mode: 'no-cors', signal: c.signal });
+          L('✅ El motor ha donat resposta al flux.');
+        } catch (e) { L('❌ El flux no respon en 20 s (' + e.name + '): ID sense emissió o motor sense connexió.'); }
+      } else L('(Enganxa un ID o acestream:// al camp d\'adalt per provar també el flux)');
+    };
+    $('play').onclick = reproduir;
+    $('obrir').onclick = () => obrirAce($('enllac').value.trim());
+    pinta();
+  </script>
+</body>
+</html>
